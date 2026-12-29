@@ -33,10 +33,28 @@ Reproducible CI workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)
   ```bash
   ADMIN_TOKEN=... node scripts/stress-test.js --url http://127.0.0.1:5000 --stock 25 --burst 120
   ```
-  Asserts `confirmedOrders === stock`, `mongoStock === 0`, `redisStock === 0`, `oversold === 0`, and `idempotencyAccepted === 1 / idempotencyBlocked === 4`.
+  Asserts `confirmedOrders === stock`, `mongoStock === 0`, `redisStock === 0`, `oversold === 0`, `idempotencyAccepted === 1 / idempotencyBlocked === 4`, and `rateLimited === 1` (4th request from same IP).
 - Frontend ESLint + Vite production build.
 
-*(Verified CI stress-test numbers will be pasted directly from the `ubuntu-latest` GitHub Actions log.)*
+### Verified CI Stress-Test Results (`ubuntu-latest`, Run [`52577105657`](https://github.com/ulekarsiddhant0-boop/flash-sale-engine/actions/runs/52577105657))
+
+Measured against **Redis 7.4.12** and **MongoDB 7 single-node replica set (`rs0`)** on GitHub Actions `ubuntu-latest` (Node.js 22):
+
+| Metric | Value | Notes |
+|---|---:|---|
+| Unit & Redis integration tests | **8 / 8 pass** | `695 ms` (`adminAuth`, `rateLimiter`, real Redis integration, `telemetry`) |
+| Seeded stock | `25` | Atomic reset (no `FLUSHALL`) |
+| Total burst buyers | `120` | 1 from idempotency probe + 119 via `/api/demo/spike` (chunks of 100 + 19) |
+| Queued / Sold Out | `25` / `95` | Exact admission cut-off via `lua/reserveStock.lua` |
+| Confirmed orders (MongoDB txns) | **`25`** | Drained asynchronously by BullMQ worker |
+| Final `mongoStock` / `redisStock` | **`0` / `0`** | Exact parity |
+| Oversold count | **`0`** | Zero overselling verified |
+| Parallel idempotency probe (5 reqs, 5 IPs) | `1` accepted, **`4` blocked** | Same `Idempotency-Key` |
+| Per-IP rate-limit probe (4 seq reqs, 1 IP) | **`1` HTTP 429** | 3 reqs / 10s sliding window |
+| Burst admission wall time | `20 ms` (`6,000` req/s burst) | Short in-process loopback burst, **not** sustained external WAN throughput |
+| Per-call Lua+enqueue latency | **`p50: 3 ms`**, **`p95: 4 ms`** | Loopback Redis + BullMQ enqueue (excludes async MongoDB drain) |
+
+*Methodology caveat:* Throughput (`6,000` req/s) reflects a short loopback admission burst inside `/api/demo/spike` on a single CI runner (not sustained multi-client HTTP load over WAN or production traffic).
 
 ## Local Setup
 
