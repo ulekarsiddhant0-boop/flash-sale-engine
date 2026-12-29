@@ -1,7 +1,9 @@
 const express = require("express");
-const router = express.Router();
-const { getProductDetails } = require("../controllers/orderController");
+const { getProductDetails, getPrimaryProduct } = require("../controllers/orderController");
 
+const router = express.Router();
+
+router.get("/primary", getPrimaryProduct);
 router.get("/:id", getProductDetails);
 
 module.exports = router;

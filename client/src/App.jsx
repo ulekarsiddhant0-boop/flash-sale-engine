@@ -1,318 +1,316 @@
-import { useState, useEffect } from "react";
-import { ShoppingCart, ShieldAlert, Zap, RefreshCw } from "lucide-react";
-import AdminDashboard from "./AdminDashboard";
-// Make sure this ID matches your seeded Product ID from your backend terminal logs
-const PRODUCT_ID = "6addc608eddaccdd6391fa01";
-const API_BASE_URL = import.meta.env.VITE_API_URL;
-function App() {
-  const adminPath = window.location.pathname === "/admin" || window.location.hash === "#/admin";
-  return adminPath ? <AdminDashboard /> : <Storefront />;
-}
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  CopyCheck,
+  Flame,
+  RotateCcw,
+  ShieldCheck,
+  ShoppingBag,
+  Zap,
+} from "lucide-react";
 
-function Storefront() {
+const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost:5000/api").replace(/\/$/, "");
+
+export default function App() {
   const [product, setProduct] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
-  const [isSubmitting, setIsSubmitting] = useState(false);
-
-  // 1. Fetch live Product Details (Utilizes our Cache-Aside Read Route)
-  const fetchProductDetails = async () => {
-    try {
-      setError("");
-      const response = await fetch(`${API_BASE_URL}/products/${PRODUCT_ID}`);
-      const result = await response.json();
-
-      if (result.success) {
-        setProduct(result.data);
-      } else {
-        setError(result.message || "Failed to load product.");
-      }
-    } catch {
-      setError(
-        "Cannot connect to the backend server. Make sure port 5000 is live!",
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [telemetry, setTelemetry] = useState({
+    rps: 0,
+    avgLatencyMs: 0,
+    p50LatencyMs: 0,
+    p95LatencyMs: 0,
+    queued: 0,
+    processing: 0,
+    confirmed: 0,
+    soldOut: 0,
+    duplicateBlocked: 0,
+    rateLimited: 0,
+    failed: 0,
+    oversold: 0,
+    currentStock: 0,
+    initialStock: 25,
+    recentEvents: [],
+  });
+  const [connected, setConnected] = useState(false);
+  const [burstSize, setBurstSize] = useState(50);
+  const [busy, setBusy] = useState(false);
+  const [statusMessage, setStatusMessage] = useState("Ready. Trigger a spike or double-click retry demo.");
 
   useEffect(() => {
-    const timer = setTimeout(fetchProductDetails, 0);
-    return () => clearTimeout(timer);
+    fetch(`${API_BASE}/products/primary`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data && data._id) setProduct(data);
+      })
+      .catch(() => {});
+
+    const es = new EventSource(`${API_BASE}/events`);
+    es.onopen = () => setConnected(true);
+    es.onerror = () => setConnected(false);
+    es.addEventListener("snapshot", (ev) => {
+      try {
+        setTelemetry(JSON.parse(ev.data));
+      } catch {
+        // ignore malformed frame
+      }
+    });
+    es.addEventListener("telemetry", (ev) => {
+      try {
+        setTelemetry(JSON.parse(ev.data));
+      } catch {
+        // ignore malformed frame
+      }
+    });
+    es.addEventListener("stock", (ev) => {
+      try {
+        const s = JSON.parse(ev.data);
+        setProduct((prev) =>
+          prev ? { ...prev, stock: s.stock, redisStock: s.stock, initialStock: s.initialStock } : prev
+        );
+      } catch {
+        // ignore malformed frame
+      }
+    });
+    return () => es.close();
   }, []);
 
-  // 2. Handle "Buy Now" Request (Hits our Concurrency Engine & Rate Limiter)
-  const handlePurchase = async () => {
-    setIsSubmitting(true);
-    setMessage("");
+  const initialStock = telemetry.initialStock || product?.initialStock || 25;
+  const remainingStock = telemetry.currentStock ?? product?.redisStock ?? product?.stock ?? 0;
+  const pct = Math.max(0, Math.min(100, (remainingStock / Math.max(initialStock, 1)) * 100));
+
+  async function buyOne() {
+    if (!product) return;
+    setBusy(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/orders/checkout`, {
+      const key = `buy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const res = await fetch(`${API_BASE}/orders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({ productId: product._id, quantity: 1, buyerId: "ui-buyer" }),
+      });
+      const body = await res.json();
+      setStatusMessage(
+        res.status === 202
+          ? `Queued ${body.orderId} (${body.latencyMs} ms) — remaining: ${body.remainingStock}`
+          : `${body.status || res.status}: ${body.error || body.message}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runSpike() {
+    setBusy(true);
+    setStatusMessage(`Launching ${burstSize} concurrent Redis-Lua buyers into BullMQ...`);
+    try {
+      const res = await fetch(`${API_BASE}/demo/spike`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ productId: PRODUCT_ID }),
+        body: JSON.stringify({ burstSize }),
       });
-
-      const result = await response.json();
-
-      if (response.status === 201) {
-        setMessage(`🎉 Success! ${result.message}`);
-        // Refresh product info to instantly update the stock tracking bar
-        fetchProductDetails();
-      } else {
-        setMessage(`⚠️ Rejection: ${result.message}`);
-      }
-    } catch {
-      setMessage("❌ Connection error while trying to process checkout.");
+      const body = await res.json();
+      setStatusMessage(
+        `Spike (${body.burstSize} concurrent in ${body.elapsedMs} ms): ${body.queued} queued, ${body.soldOut} sold out, ${body.oversold} oversold (p95 ${body.p95Ms} ms)`
+      );
     } finally {
-      setIsSubmitting(false);
+      setBusy(false);
     }
-  };
+  }
 
-  if (loading)
-    return (
-      <div style={styles.center}>
-        <h3>Loading Flash Sale Engine...</h3>
-      </div>
-    );
-  if (error)
-    return (
-      <div style={styles.center}>
-        <h3 style={{ color: "red" }}>{error}</h3>
-        <button onClick={fetchProductDetails} style={styles.button}>
-          Retry
-        </button>
-      </div>
-    );
+  async function runIdempotencyDemo() {
+    if (!product) return;
+    setBusy(true);
+    const sharedKey = `demo-idem-${Date.now()}`;
+    try {
+      const responses = await Promise.all([
+        fetch(`${API_BASE}/orders`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": sharedKey },
+          body: JSON.stringify({ productId: product._id, quantity: 1, buyerId: "double-clicker" }),
+        }).then(async (r) => ({ status: r.status, body: await r.json() })),
+        fetch(`${API_BASE}/orders`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": sharedKey },
+          body: JSON.stringify({ productId: product._id, quantity: 1, buyerId: "double-clicker" }),
+        }).then(async (r) => ({ status: r.status, body: await r.json() })),
+      ]);
+      const accepted = responses.filter((r) => r.status === 202).length;
+      const blocked = responses.filter((r) => r.body && r.body.duplicate).length;
+      setStatusMessage(
+        `Double-click retry (${sharedKey.slice(0, 18)}…): ${accepted} queued, ${blocked} blocked by idempotency key (0 extra charge).`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resetDemo() {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/demo/reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stock: 25 }),
+      });
+      const body = await res.json();
+      setStatusMessage(`Demo reset: ${body.stock} units loaded atomically into MongoDB + Redis (no FLUSHALL).`);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
-    <div style={styles.container}>
-      <header style={styles.header}>
-        <Zap color="#EAB308" size={32} fill="#EAB308" />
-        <h1>Lightning Flash Sale Portal</h1>
+    <div className="app-shell">
+      <header className="top-header">
+        <div className="brand-row">
+          <span className="brand-badge">GRiD v2</span>
+          <h1>Flash Sale Engine</h1>
+        </div>
+        <div className="status-pills">
+          <span className={`pill ${connected ? "live" : "danger"}`}>
+            <span className="dot" />
+            {connected ? "SSE Live Stream" : "Reconnecting"}
+          </span>
+          <span className={`pill ${telemetry.oversold === 0 ? "live" : "danger"}`}>
+            <ShieldCheck size={14} />
+            {telemetry.oversold} Oversold
+          </span>
+        </div>
       </header>
 
-      <main style={styles.card}>
-        <div style={styles.badge}>LIVE DEALS</div>
-        <h2 style={styles.title}>{product?.name}</h2>
-        <p style={styles.desc}>{product?.description}</p>
-
-        <div style={styles.priceContainer}>
-          <span style={styles.flashPrice}>${product?.flashPrice}</span>
-          <span style={styles.originalPrice}>${product?.price}</span>
+      <section className="telemetry-bar" aria-label="Live Telemetry">
+        <div className="metric-card">
+          <div className="metric-label">Live RPS</div>
+          <div className="metric-value blue">{telemetry.rps}</div>
         </div>
-
-        {/* Real-time Dynamic Stock Tracker */}
-        <div style={styles.stockWrapper}>
-          <div style={styles.stockHeader}>
-            <span>
-              Available Stock: <strong>{product?.stock} units</strong>
-            </span>
-            <span>{product?.stock > 0 ? "In Stock" : "SOLD OUT"}</span>
+        <div className="metric-card">
+          <div className="metric-label">Avg / p95 Latency</div>
+          <div className="metric-value">
+            {telemetry.avgLatencyMs}
+            <span style={{ fontSize: "0.85rem", color: "#93a4c3" }}> / {telemetry.p95LatencyMs} ms</span>
           </div>
-          <div style={styles.progressBarBg}>
+        </div>
+        <div className="metric-card">
+          <div className="metric-label">Confirmed Orders</div>
+          <div className="metric-value emerald">{telemetry.confirmed}</div>
+        </div>
+        <div className="metric-card">
+          <div className="metric-label">Oversold Count</div>
+          <div className={`metric-value ${telemetry.oversold === 0 ? "emerald" : "rose"}`}>
+            {telemetry.oversold}
+          </div>
+        </div>
+        <div className="metric-card">
+          <div className="metric-label">Idempotency Blocks</div>
+          <div className="metric-value violet">{telemetry.duplicateBlocked}</div>
+        </div>
+        <div className="metric-card">
+          <div className="metric-label">Rate Limited (429)</div>
+          <div className="metric-value amber">{telemetry.rateLimited}</div>
+        </div>
+      </section>
+
+      <main className="grid-main">
+        <section className="panel">
+          <h2>
+            <ShoppingBag size={18} />
+            {product?.name || "Loading active flash drop..."}
+          </h2>
+          <div className="price-row">
+            <span className="flash-price">₹{(product?.flashPrice ?? 34999).toLocaleString("en-IN")}</span>
+            <span className="orig-price">₹{(product?.price ?? 59999).toLocaleString("en-IN")}</span>
+            <span className="discount-tag">42% OFF</span>
+          </div>
+
+          <div className="stock-header">
+            <span style={{ color: "#93a4c3", fontSize: "0.88rem" }}>Atomic Redis Inventory</span>
+            <strong style={{ fontSize: "1.1rem" }}>
+              {remainingStock} / {initialStock} units left
+            </strong>
+          </div>
+          <div className="progress-track">
             <div
-              style={{
-                ...styles.progressBarFill,
-                width: `${(product?.stock / 10) * 100}%`,
-              }}
-            ></div>
+              className={`progress-fill ${pct < 25 ? "low" : ""}`}
+              style={{ width: `${pct}%` }}
+            />
           </div>
-        </div>
 
-        {/* Action Button */}
-        <button
-          onClick={handlePurchase}
-          disabled={isSubmitting || product?.stock <= 0}
-          style={product?.stock > 0 ? styles.buyButton : styles.disabledButton}
-        >
-          <ShoppingCart size={20} />
-          {isSubmitting
-            ? "Securing Item..."
-            : product?.stock > 0
-              ? "FLASH BUY NOW"
-              : "SOLD OUT"}
-        </button>
-
-        {/* Real-time Firewall & Transaction Notifications */}
-        {message && (
-          <div
-            style={message.includes("🎉") ? styles.successBox : styles.alertBox}
-          >
-            {message.includes("Too many") ? <ShieldAlert size={18} /> : null}
-            <span>{message}</span>
+          <div className="burst-selector">
+            <span>Spike burst:</span>
+            {[25, 50, 100].map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={burstSize === n ? "active" : ""}
+                onClick={() => setBurstSize(n)}
+              >
+                {n} buyers
+              </button>
+            ))}
           </div>
-        )}
+
+          <div className="controls-grid">
+            <button type="button" className="btn-primary" disabled={busy || remainingStock <= 0} onClick={buyOne}>
+              <Zap size={16} /> Buy 1 Unit
+            </button>
+            <button type="button" className="btn-spike" disabled={busy} onClick={runSpike}>
+              <Flame size={16} /> Simulate {burstSize}× Spike
+            </button>
+            <button type="button" className="btn-idem" disabled={busy} onClick={runIdempotencyDemo}>
+              <CopyCheck size={16} /> Double-Click Idempotency
+            </button>
+            <button type="button" className="btn-ghost" disabled={busy} onClick={resetDemo}>
+              <RotateCcw size={16} /> Reset Stock (25)
+            </button>
+          </div>
+
+          <div className="banner" role="status">
+            {statusMessage}
+          </div>
+        </section>
+
+        <section className="panel">
+          <h2>
+            <Activity size={18} />
+            Live Queue Stage Tracker
+          </h2>
+          <div className="stage-pipeline">
+            <div className="stage-box">
+              <span>Queued</span>
+              <strong style={{ color: "#60a5fa" }}>{telemetry.queued}</strong>
+            </div>
+            <div className="stage-box">
+              <span>Processing</span>
+              <strong style={{ color: "#f59e0b" }}>{telemetry.processing}</strong>
+            </div>
+            <div className="stage-box">
+              <span>Confirmed</span>
+              <strong style={{ color: "#10b981" }}>{telemetry.confirmed}</strong>
+            </div>
+            <div className="stage-box">
+              <span>Sold Out</span>
+              <strong style={{ color: "#f43f5e" }}>{telemetry.soldOut}</strong>
+            </div>
+          </div>
+
+          <div className="event-feed">
+            {telemetry.recentEvents.length === 0 ? (
+              <div style={{ color: "#93a4c3", fontSize: "0.85rem", padding: "12px 0" }}>
+                No orders yet — fire a concurrent spike to watch Redis Lua → BullMQ → MongoDB transactions in real time.
+              </div>
+            ) : (
+              telemetry.recentEvents.map((ev) => (
+                <div key={ev.id} className="event-row">
+                  <span className={`badge ${ev.stage}`}>{ev.stage}</span>
+                  <span>{ev.orderId || ev.clientIp || "event"}</span>
+                  <span style={{ color: "#93a4c3" }}>
+                    {typeof ev.latencyMs === "number" ? `${ev.latencyMs}ms` : ""}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
       </main>
-
-      <button onClick={fetchProductDetails} style={styles.refreshBtn}>
-        <RefreshCw size={16} /> Refresh Market Price
-      </button>
-      <a href="/#/admin" style={{ color: "#94A3B8", marginTop: "16px" }}>Admin</a>
     </div>
   );
 }
-
-const styles = {
-  container: {
-    fontFamily: "system-ui, sans-serif",
-    backgroundColor: "#0F172A",
-    color: "#F8FAFC",
-    minHeight: "100vh",
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: "20px",
-  },
-  header: {
-    display: "flex",
-    alignItems: "center",
-    gap: "12px",
-    marginBottom: "30px",
-  },
-  card: {
-    backgroundColor: "#1E293B",
-    borderRadius: "16px",
-    padding: "32px",
-    width: "100%",
-    maxWidth: "450px",
-    boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.3)",
-    border: "1px solid #334155",
-    position: "relative",
-  },
-  badge: {
-    backgroundColor: "#EF4444",
-    color: "white",
-    fontWeight: "bold",
-    fontSize: "12px",
-    padding: "4px 12px",
-    borderRadius: "9999px",
-    display: "inline-block",
-    marginBottom: "16px",
-  },
-  title: { fontSize: "24px", margin: "0 0 8px 0", fontWeight: "700" },
-  desc: {
-    color: "#94A3B8",
-    fontSize: "14px",
-    lineHeight: "1.5",
-    margin: "0 0 24px 0",
-  },
-  priceContainer: {
-    display: "flex",
-    alignItems: "baseline",
-    gap: "12px",
-    marginBottom: "24px",
-  },
-  flashPrice: { fontSize: "36px", fontWeight: "800", color: "#22C55E" },
-  originalPrice: {
-    fontSize: "18px",
-    textDecoration: "line-through",
-    color: "#64748B",
-  },
-  stockWrapper: { marginBottom: "28px" },
-  stockHeader: {
-    display: "flex",
-    justifyContent: "space-between",
-    fontSize: "14px",
-    marginBottom: "8px",
-    color: "#CBD5E1",
-  },
-  progressBarBg: {
-    height: "8px",
-    backgroundColor: "#334155",
-    borderRadius: "9999px",
-    overflow: "hidden",
-  },
-  progressBarFill: {
-    height: "100%",
-    backgroundColor: "#EAB308",
-    transition: "width 0.4s ease-in-out",
-  },
-  buyButton: {
-    width: "100%",
-    backgroundColor: "#EF4444",
-    color: "white",
-    border: "none",
-    padding: "14px",
-    borderRadius: "8px",
-    fontSize: "16px",
-    fontWeight: "bold",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: "8px",
-    cursor: "pointer",
-    transition: "background 0.2s",
-  },
-  disabledButton: {
-    width: "100%",
-    backgroundColor: "#475569",
-    color: "#94A3B8",
-    border: "none",
-    padding: "14px",
-    borderRadius: "8px",
-    fontSize: "16px",
-    fontWeight: "bold",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: "8px",
-    cursor: "not-allowed",
-  },
-  successBox: {
-    marginTop: "20px",
-    padding: "12px",
-    backgroundColor: "rgba(34, 197, 94, 0.15)",
-    border: "1px solid #22C55E",
-    color: "#4ADE80",
-    borderRadius: "8px",
-    fontSize: "14px",
-    display: "flex",
-    alignItems: "center",
-    gap: "8px",
-  },
-  alertBox: {
-    marginTop: "20px",
-    padding: "12px",
-    backgroundColor: "rgba(239, 68, 68, 0.15)",
-    border: "1px solid #EF4444",
-    color: "#FCA5A5",
-    borderRadius: "8px",
-    fontSize: "14px",
-    display: "flex",
-    alignItems: "center",
-    gap: "8px",
-  },
-  center: {
-    display: "flex",
-    flexDirection: "column",
-    height: "100vh",
-    justifyContent: "center",
-    alignItems: "center",
-    backgroundColor: "#0F172A",
-    color: "white",
-  },
-  refreshBtn: {
-    marginTop: "16px",
-    backgroundColor: "transparent",
-    border: "none",
-    color: "#64748B",
-    cursor: "pointer",
-    fontSize: "13px",
-    display: "flex",
-    alignItems: "center",
-    gap: "6px",
-  },
-  button: {
-    marginTop: "12px",
-    padding: "8px 16px",
-    backgroundColor: "#334155",
-    border: "none",
-    color: "white",
-    borderRadius: "4px",
-    cursor: "pointer",
-  },
-};
-
-export default App;

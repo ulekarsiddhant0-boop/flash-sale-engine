@@ -1,20 +1,43 @@
-
+const fs = require("fs");
+const path = require("path");
 const Redis = require("ioredis");
-require("dotenv").config();
 
-if (!process.env.REDIS_URL) {
-  console.error("❌ CRITICAL: REDIS_URL is missing in your .env file!");
-  process.exit(1);
+const RESERVE_LUA = fs.readFileSync(path.join(__dirname, "..", "lua", "reserveStock.lua"), "utf8");
+const RELEASE_LUA = fs.readFileSync(path.join(__dirname, "..", "lua", "releaseStock.lua"), "utf8");
+
+let sharedClient = null;
+
+function createRedisClient(url, overrides = {}) {
+  const redisUrl = url || process.env.REDIS_URL || "redis://127.0.0.1:6379";
+  const client = new Redis(redisUrl, {
+    maxRetriesPerRequest: null, // required by BullMQ
+    enableReadyCheck: true,
+    ...overrides,
+  });
+  client.defineCommand("reserveStock", { numberOfKeys: 3, lua: RESERVE_LUA });
+  client.defineCommand("releaseStock", { numberOfKeys: 3, lua: RELEASE_LUA });
+  return client;
 }
 
-const redis = new Redis(process.env.REDIS_URL);
+function getRedisClient() {
+  if (!sharedClient) {
+    sharedClient = createRedisClient();
+  }
+  return sharedClient;
+}
 
-redis.on("connect", () => {
-  console.log("⚡ Redis Cloud Connected Successfully!");
-});
+async function closeRedisClient() {
+  if (sharedClient) {
+    const client = sharedClient;
+    sharedClient = null;
+    await client.quit();
+  }
+}
 
-redis.on("error", (err) => {
-  console.error("❌ Redis Connection Error:", err);
-});
-
-module.exports = redis;
+module.exports = {
+  RESERVE_LUA,
+  RELEASE_LUA,
+  createRedisClient,
+  getRedisClient,
+  closeRedisClient,
+};
