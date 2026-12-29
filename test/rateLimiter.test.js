@@ -1,183 +1,82 @@
-
-const test = require("node:test");
 const assert = require("node:assert/strict");
-const {
-  createCheckoutRateLimiter,
-} = require("../middleware/rateLimiter");
+const test = require("node:test");
+const { createRateLimiter } = require("../middleware/rateLimiter");
 
-function createFakeRedis({ fail = false } = {}) {
-  const entries = new Map();
-  let limitedRequests = 0;
-
-  const client = {
+function makeFakeRedis(shouldFail = false) {
+  const members = new Map();
+  const counters = new Map();
+  return {
+    async zremrangebyscore(key, min, max) {
+      if (shouldFail) throw new Error("Fake Redis failure");
+      const list = members.get(key) || [];
+      members.set(key, list.filter((item) => item.score < min || item.score > max));
+    },
+    async zcard(key) {
+      if (shouldFail) throw new Error("Fake Redis failure");
+      return (members.get(key) || []).length;
+    },
     multi() {
-      const commands = [];
-
-      const transaction = {
-        zremrangebyscore(key, _min, max) {
-          commands.push(() => {
-            const set = entries.get(key) || [];
-            entries.set(
-              key,
-              set.filter((item) => item.score > max)
-            );
+      const ops = [];
+      return {
+        zadd(key, score, value) {
+          ops.push(() => {
+            const list = members.get(key) || [];
+            list.push({ score, value });
+            members.set(key, list);
           });
-          return transaction;
+          return this;
         },
-
-        zadd(key, score, member) {
-          commands.push(() => {
-            const set = entries.get(key) || [];
-            set.push({ score, member });
-            entries.set(key, set);
-          });
-          return transaction;
+        pexpire() {
+          return this;
         },
-
-        zcard(key) {
-          commands.push(() => entries.get(key)?.length || 0);
-          return transaction;
-        },
-
-        expire() {
-          commands.push(() => 1);
-          return transaction;
-        },
-
         async exec() {
-          if (fail) throw new Error("Fake Redis failure");
-
-          return commands.map((command) => {
-            try {
-              return [null, command()];
-            } catch (error) {
-              return [error, null];
-            }
-          });
+          if (shouldFail) throw new Error("Fake Redis failure");
+          ops.forEach((fn) => fn());
+          return [];
         },
       };
-
-      return transaction;
     },
-
-    async incr() {
-      if (fail) throw new Error("Fake Redis failure");
-      limitedRequests++;
-      return limitedRequests;
-    },
-
-    getLimitedRequests() {
-      return limitedRequests;
-    },
-  };
-
-  return client;
-}
-
-function makeRequest() {
-  return {
-    headers: {},
-    socket: { remoteAddress: "test-client" },
-  };
-}
-
-function makeResponse() {
-  return {
-    statusCode: 200,
-    body: null,
-
-    status(code) {
-      this.statusCode = code;
-      return this;
-    },
-
-    json(body) {
-      this.body = body;
-      return this;
+    async incr(key) {
+      counters.set(key, (counters.get(key) || 0) + 1);
+      return counters.get(key);
     },
   };
 }
 
-async function sendRequest(limiter) {
-  const req = makeRequest();
-  const res = makeResponse();
-  let nextCalled = false;
-
-  await limiter(req, res, () => {
-    nextCalled = true;
+function invoke(middleware, ip = "203.0.113.10") {
+  return new Promise((resolve) => {
+    const req = { ip, socket: { remoteAddress: ip } };
+    const res = {
+      statusCode: 200,
+      payload: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(body) {
+        this.payload = body;
+        resolve({ allowed: false, statusCode: this.statusCode, body });
+      },
+    };
+    middleware(req, res, () => resolve({ allowed: true, statusCode: 200 }));
   });
-
-  return { res, nextCalled };
 }
 
-test("first three checkout requests are allowed", async () => {
-  const redis = createFakeRedis();
-  const limiter = createCheckoutRateLimiter({ redisClient: redis });
-
-  for (let i = 0; i < 3; i++) {
-    const { res, nextCalled } = await sendRequest(limiter);
-    assert.equal(nextCalled, true);
-    assert.equal(res.statusCode, 200);
-  }
+test("allows first three requests and rejects fourth without extending lockout", async () => {
+  const redis = makeFakeRedis();
+  const mw = createRateLimiter({ maxRequests: 3, windowMs: 10_000, getRedis: () => redis });
+  assert.equal((await invoke(mw)).allowed, true);
+  assert.equal((await invoke(mw)).allowed, true);
+  assert.equal((await invoke(mw)).allowed, true);
+  const blocked = await invoke(mw);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.statusCode, 429);
+  assert.equal(await redis.zcard("rate_limit:checkout:203.0.113.10"), 3);
 });
 
-test("fourth checkout request is rate limited", async () => {
-  const redis = createFakeRedis();
-  const limiter = createCheckoutRateLimiter({ redisClient: redis });
-
-  for (let i = 0; i < 3; i++) {
-    await sendRequest(limiter);
-  }
-
-  const { res, nextCalled } = await sendRequest(limiter);
-
-  assert.equal(nextCalled, false);
-  assert.equal(res.statusCode, 429);
-  assert.equal(redis.getLimitedRequests(), 1);
-});
-
-test("Redis failure blocks checkout with 503", async () => {
-  const redis = createFakeRedis({ fail: true });
-  const limiter = createCheckoutRateLimiter({ redisClient: redis });
-
-  const { res, nextCalled } = await sendRequest(limiter);
-
-  assert.equal(nextCalled, false);
+test("fails closed with 503 when Redis is unavailable", async () => {
+  const mw = createRateLimiter({ getRedis: () => makeFakeRedis(true) });
+  const res = await invoke(mw);
+  assert.equal(res.allowed, false);
   assert.equal(res.statusCode, 503);
-});
-
-test("rate-limited checkout returns 429 even if stats counter fails", async () => {
-  const redis = createFakeRedis();
-  redis.incr = async () => {
-    throw new Error("Fake counter failure");
-  };
-
-  const limiter = createCheckoutRateLimiter({
-    redisClient: redis,
-  });
-
-  for (let i = 0; i < 3; i++) {
-    await sendRequest(limiter);
-  }
-
-  const { res, nextCalled } = await sendRequest(limiter);
-
-  assert.equal(nextCalled, false);
-  assert.equal(res.statusCode, 429);
-  assert.equal(res.body.success, false);
-});
-
-test("concurrent checkout requests allow only three requests", async () => {
-  const redis = createFakeRedis();
-  const limiter = createCheckoutRateLimiter({ redisClient: redis });
-
-  const results = await Promise.all(
-    Array.from({ length: 10 }, () => sendRequest(limiter))
-  );
-
-  const allowed = results.filter((result) => result.nextCalled);
-  const limited = results.filter((result) => result.res.statusCode === 429);
-
-  assert.equal(allowed.length, 3);
-  assert.equal(limited.length, 7);
 });

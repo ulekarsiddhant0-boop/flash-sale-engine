@@ -1,27 +1,27 @@
 {
   "name": "flash-sale-engine",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "version": "2.0.0",
+  "description": "Zero-oversell distributed flash-sale engine with Redis Lua atomic stock reservation, BullMQ async worker queue, MongoDB transactions, idempotency keys, SSE live telemetry, and interactive spike simulator.",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "NODE_OPTIONS=--openssl-legacy-provider nodemon server.js",
-    "test": "node --test"
+    "dev": "nodemon server.js",
+    "seed": "node seed.js",
+    "test": "node --test test/*.test.js",
+    "stress": "node scripts/stress-test.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "type": "commonjs",
   "dependencies": {
     "bullmq": "^5.79.1",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "helmet": "^8.1.0",
     "ioredis": "^5.11.1",
     "mongoose": "^9.7.0"
   },
   "devDependencies": {
-    "artillery": "^2.0.33",
     "nodemon": "^3.1.14"
   }
 }
