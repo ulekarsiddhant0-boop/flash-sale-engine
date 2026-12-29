@@ -49,13 +49,18 @@ async function main() {
   const productId = reset.body.productId;
   console.log(`Stress test start: productId=${productId} stock=${stock} burst=${burst}`);
 
-  // 2. Send duplicate-key idempotency check (5 parallel requests with the exact same key).
+  // 2. Send duplicate-key idempotency check (5 parallel requests with the exact same key
+  // from 5 distinct client IPs behind proxy so rate limiting does not mask the test).
   const dupKey = `idem-stress-${crypto.randomUUID()}`;
   const dupResults = await Promise.all(
-    Array.from({ length: 5 }, () =>
+    Array.from({ length: 5 }, (_, idx) =>
       requestJson(`${baseUrl}/api/orders`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": dupKey },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": dupKey,
+          "X-Forwarded-For": `198.51.100.${idx + 1}`,
+        },
         body: JSON.stringify({ productId, quantity: 1, buyerId: "idem-tester" }),
       })
     )
@@ -66,6 +71,26 @@ async function main() {
   if (dupAccepted !== 1 || dupBlocked !== 4) {
     throw new Error(`Idempotency invariant failed: accepted=${dupAccepted} blocked=${dupBlocked}`);
   }
+
+  // 2b. Verify per-IP sliding-window rate limiter blocks the 4th request inside 10s.
+  let rateLimitedCount = 0;
+  for (let i = 0; i < 4; i++) {
+    const rl = await requestJson(`${baseUrl}/api/orders`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": dupKey,
+        "X-Forwarded-For": "198.51.100.99",
+      },
+      body: JSON.stringify({ productId, quantity: 1, buyerId: "rl-tester" }),
+    });
+    if (rl.status === 429) rateLimitedCount += 1;
+  }
+  console.log(`Rate-limit check (4 reqs same IP): rateLimited=${rateLimitedCount}`);
+  if (rateLimitedCount !== 1) {
+    throw new Error(`Rate-limit invariant failed: expected 1 HTTP 429, got ${rateLimitedCount}`);
+  }
+  const dupRateLimited = rateLimitedCount;
 
   // 3. Fire concurrent burst via /api/demo/spike (uses internal Lua+BullMQ pipeline).
   // Split into chunks of 100 because /api/demo/spike caps per-call burst at 100.
@@ -115,6 +140,7 @@ async function main() {
     soldOut: totalSoldOut,
     idempotencyAccepted: dupAccepted,
     idempotencyBlocked: dupBlocked,
+    rateLimited: dupRateLimited,
     mongoStock: stats.stock,
     redisStock: stats.redisStock,
     confirmedOrders: stats.successfulOrders,
