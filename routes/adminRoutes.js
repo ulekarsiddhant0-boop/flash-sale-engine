@@ -1,4 +1,5 @@
 const express = require("express");
+const mongoose = require("mongoose");
 const requireAdminToken = require("../middleware/adminAuth");
 const { getRedisClient } = require("../config/redis");
 const DefaultProduct = require("../models/Product");
@@ -69,11 +70,22 @@ function createAdminRouter(deps) {
         });
       }
 
-      const product = await Product.findOne({ isActive: true }).sort({ createdAt: 1 }).lean();
+      // Read product stock and confirmed order count inside one snapshot-consistent
+      // session so concurrent worker commits never cause read-skew anomalies.
+      const session = await mongoose.startSession();
+      let product = null;
+      let successfulOrders = 0;
+      try {
+        await session.withTransaction(async () => {
+          product = await Product.findOne({ isActive: true }).sort({ createdAt: 1 }).session(session).lean();
+          successfulOrders = product
+            ? await Order.countDocuments({ productId: product._id, status: "CONFIRMED" }).session(session)
+            : 0;
+        });
+      } finally {
+        await session.endSession();
+      }
       const rateLimitedRequests = Number((await redis.get("stats:rate_limited_requests")) || 0);
-      const successfulOrders = product
-        ? await Order.countDocuments({ productId: product._id, status: "CONFIRMED" })
-        : 0;
       const redisStock = product
         ? Number((await redis.get(`product:${product._id}:stock`)) ?? product.stock)
         : 0;

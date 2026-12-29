@@ -125,7 +125,7 @@ async function main() {
       throw new Error(`Stats failed (${check.status})`);
     }
     stats = check.body;
-    if (stats.successfulOrders >= stock && stats.redisStock === 0) {
+    if (stats.successfulOrders >= stock && stats.stock === 0 && stats.redisStock === 0) {
       break;
     }
     await new Promise((r) => setTimeout(r, 200));

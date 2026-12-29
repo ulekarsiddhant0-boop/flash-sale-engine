@@ -33,7 +33,7 @@ async function processOrderJob(job) {
       updatedProduct = await Product.findOneAndUpdate(
         { _id: productId, stock: { $gte: quantity } },
         { $inc: { stock: -quantity } },
-        { new: true, session }
+        { returnDocument: "after", session }
       );
 
       if (!updatedProduct) {
